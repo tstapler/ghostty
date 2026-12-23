@@ -293,8 +293,49 @@ const ResponseHandler = struct {
 /// The stream type using our response handler
 const ResponseStream = stream.Stream(ResponseHandler);
 
+/// Interns OSC 8 URIs so a cell can export a terminal-wide hyperlink id: page-local
+/// ids repeat across pages, so they cannot identify a link. Ids are 1..65535 in
+/// first-seen order; once the table is full new URIs get id 0 (not clickable).
+const UriTable = struct {
+    ids: std.StringHashMapUnmanaged(u16) = .empty,
+    uris: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *UriTable, alloc: Allocator) void {
+        for (self.uris.items) |uri| alloc.free(uri);
+        self.uris.deinit(alloc);
+        self.ids.deinit(alloc);
+    }
+
+    fn intern(self: *UriTable, alloc: Allocator, uri: []const u8) u16 {
+        if (self.ids.get(uri)) |id| return id;
+        if (self.uris.items.len >= std.math.maxInt(u16)) return 0;
+        const owned = alloc.dupe(u8, uri) catch return 0;
+        const id: u16 = @intCast(self.uris.items.len + 1);
+        self.uris.append(alloc, owned) catch {
+            alloc.free(owned);
+            return 0;
+        };
+        self.ids.put(alloc, owned, id) catch {
+            _ = self.uris.pop();
+            alloc.free(owned);
+            return 0;
+        };
+        return id;
+    }
+};
+
+/// The terminal-wide hyperlink id for `cell` (0 when it is not a hyperlink or the table is full).
+fn hyperlinkIdFor(wrapper: *const TerminalWrapper, page: anytype, cell: anytype) u16 {
+    if (!cell.hyperlink) return 0;
+    const link_id = page.lookupHyperlink(cell) orelse return 0;
+    const entry = page.hyperlink_set.get(page.memory, link_id);
+    return wrapper.uri_table.intern(wrapper.alloc, entry.uri.slice(page.memory));
+}
+
 /// Wrapper struct that owns the Terminal, stream, and RenderState.
 const TerminalWrapper = struct {
+    /// Heap-allocated so the const-wrapper cell readers can still intern.
+    uri_table: *UriTable,
     alloc: Allocator,
     terminal: Terminal,
     handler: ResponseHandler,
@@ -357,6 +398,11 @@ pub fn newWithConfig(
         std.heap.c_allocator;
 
     const wrapper = alloc.create(TerminalWrapper) catch return null;
+    const uri_table = alloc.create(UriTable) catch {
+        alloc.destroy(wrapper);
+        return null;
+    };
+    uri_table.* = .{};
 
     // Parse config or use defaults
     const scrollback_limit: usize = if (config_) |cfg|
@@ -410,6 +456,7 @@ pub fn newWithConfig(
         .max_scrollback = scrollback_limit,
         .colors = colors,
     }) catch {
+        alloc.destroy(uri_table);
         alloc.destroy(wrapper);
         return null;
     };
@@ -424,6 +471,7 @@ pub fn newWithConfig(
     wrapper.stream = ResponseStream.init(wrapper.handler);
 
     wrapper.* = .{
+        .uri_table = uri_table,
         .alloc = alloc,
         .terminal = wrapper.terminal,
         .handler = wrapper.handler,
@@ -451,6 +499,8 @@ pub fn free(ptr: ?*anyopaque) callconv(.c) void {
     wrapper.response_buffer.deinit(alloc);
     wrapper.render_state.deinit(alloc);
     wrapper.terminal.deinit(alloc);
+    wrapper.uri_table.deinit(alloc);
+    alloc.destroy(wrapper.uri_table);
     alloc.destroy(wrapper);
 }
 
@@ -672,7 +722,7 @@ pub fn renderStateGetViewport(
                     .wide => 2,
                     .spacer_tail, .spacer_head => 0,
                 },
-                .hyperlink_id = if (cell.hyperlink) 1 else 0,
+                .hyperlink_id = hyperlinkIdFor(wrapper, page, cell),
                 .grapheme_len = grapheme_len,
             };
             idx += 1;
@@ -864,7 +914,7 @@ pub fn getScrollbackLine(
                 .wide => 2,
                 .spacer_tail, .spacer_head => 0,
             },
-            .hyperlink_id = if (cell.hyperlink) 1 else 0,
+            .hyperlink_id = hyperlinkIdFor(wrapper, page, cell),
             .grapheme_len = grapheme_len,
         };
     }
@@ -973,6 +1023,24 @@ pub fn readResponse(ptr: ?*anyopaque, out: [*]u8, buf_size: usize) callconv(.c) 
     return @intCast(len);
 }
 
+/// Copy the URI for a hyperlink id (as reported in `GhosttyCell.hyperlink_id`) into `buf`.
+/// Returns the URI's byte length (which may exceed `buf_len`, in which case the copy is
+/// truncated), or -1 for a null terminal or an unknown id.
+pub fn getHyperlinkUri(
+    ptr: ?*anyopaque,
+    id: u16,
+    buf: [*]u8,
+    buf_len: usize,
+) callconv(.c) c_int {
+    const wrapper: *const TerminalWrapper = @ptrCast(@alignCast(ptr orelse return -1));
+    const uris = wrapper.uri_table.uris.items;
+    if (id == 0 or id > uris.len) return -1;
+    const uri = uris[id - 1];
+    const n = @min(uri.len, buf_len);
+    @memcpy(buf[0..n], uri[0..n]);
+    return @intCast(uri.len);
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -1002,4 +1070,64 @@ test "terminal write and read via render state" {
     try std.testing.expectEqual(@as(u32, 'l'), cells[2].codepoint);
     try std.testing.expectEqual(@as(u32, 'l'), cells[3].codepoint);
     try std.testing.expectEqual(@as(u32, 'o'), cells[4].codepoint);
+}
+
+fn expectUri(term: ?*anyopaque, id: u16, want: []const u8) !void {
+    var buf: [128]u8 = undefined;
+    const n = getHyperlinkUri(term, id, &buf, buf.len);
+    try std.testing.expectEqual(@as(c_int, @intCast(want.len)), n);
+    try std.testing.expectEqualStrings(want, buf[0..want.len]);
+}
+
+test "hyperlink ids: distinct links get distinct ids, same uri shares one" {
+    const term = new(40, 6);
+    defer free(term);
+
+    const s = "\x1b]8;;https://a.example/1\x1b\\AA\x1b]8;;\x1b\\ " ++
+        "\x1b]8;id=x;https://b.example/2\x1b\\BB\x1b]8;;\x1b\\ " ++
+        "\x1b]8;;https://a.example/1\x1b\\CC\x1b]8;;\x1b\\ plain";
+    write(term, s, s.len);
+    _ = renderStateUpdate(term);
+
+    var cells: [40 * 6]GhosttyCell = undefined;
+    try std.testing.expectEqual(@as(c_int, 40 * 6), renderStateGetViewport(term, &cells, cells.len));
+
+    const a = cells[0].hyperlink_id; // "AA" (implicit id)
+    const b = cells[3].hyperlink_id; // "BB" (explicit id)
+    const c = cells[6].hyperlink_id; // "CC", same uri as "AA"
+    try std.testing.expect(a != 0 and b != 0);
+    try std.testing.expect(a != b);
+    try std.testing.expectEqual(a, cells[1].hyperlink_id);
+    try std.testing.expectEqual(a, c);
+    try std.testing.expectEqual(@as(u16, 0), cells[2].hyperlink_id); // the space between links
+    try std.testing.expectEqual(@as(u16, 0), cells[9].hyperlink_id); // "plain"
+
+    try expectUri(term, a, "https://a.example/1");
+    try expectUri(term, b, "https://b.example/2");
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(c_int, -1), getHyperlinkUri(term, 0, &buf, buf.len));
+    try std.testing.expectEqual(@as(c_int, -1), getHyperlinkUri(term, 999, &buf, buf.len));
+    // A short buffer truncates the copy but still reports the full length.
+    try std.testing.expectEqual(@as(c_int, 19), getHyperlinkUri(term, a, &buf, buf.len));
+    try std.testing.expectEqualStrings("https://", buf[0..8]);
+}
+
+test "hyperlink ids: scrollback rows export the same ids" {
+    const term = newWithConfig(20, 3, &.{ .scrollback_limit = 100, .fg_color = 0, .bg_color = 0, .cursor_color = 0, .palette = [_]u32{0} ** 16 });
+    defer free(term);
+
+    const link = "\x1b]8;;https://sb.example/9\x1b\\LINK\x1b]8;;\x1b\\";
+    write(term, link, link.len);
+    var i: usize = 0;
+    while (i < 6) : (i += 1) write(term, "\r\nfiller", 9);
+    _ = renderStateUpdate(term);
+    try std.testing.expect(getScrollbackLength(term) > 0);
+
+    var row: [20]GhosttyCell = undefined;
+    try std.testing.expectEqual(@as(c_int, 20), getScrollbackLine(term, 0, &row, row.len));
+    const id = row[0].hyperlink_id;
+    try std.testing.expect(id != 0);
+    try std.testing.expectEqual(id, row[3].hyperlink_id);
+    try std.testing.expectEqual(@as(u16, 0), row[4].hyperlink_id);
+    try expectUri(term, id, "https://sb.example/9");
 }

@@ -84,6 +84,7 @@ pub const terminal_get_scrollback_length = terminal.getScrollbackLength;
 pub const terminal_get_scrollback_line = terminal.getScrollbackLine;
 pub const terminal_get_scrollback_grapheme = terminal.getScrollbackGrapheme;
 pub const terminal_is_row_wrapped = terminal.isRowWrapped;
+pub const terminal_get_hyperlink_uri = terminal.getHyperlinkUri;
 
 // Response API (for DSR and other queries)
 pub const terminal_has_response = terminal.hasResponse;
