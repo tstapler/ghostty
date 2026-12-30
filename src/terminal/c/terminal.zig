@@ -294,32 +294,62 @@ const ResponseHandler = struct {
 const ResponseStream = stream.Stream(ResponseHandler);
 
 /// Interns OSC 8 URIs so a cell can export a terminal-wide hyperlink id: page-local
-/// ids repeat across pages, so they cannot identify a link. Ids are 1..65535 in
-/// first-seen order; once the table is full new URIs get id 0 (not clickable).
+/// ids repeat across pages, so they cannot identify a link. Ids are 1..max_count in
+/// first-seen order and are never recycled (JS callers cache by id, so reuse would
+/// point old cells at the wrong URL). Fail-soft: past `max_count` ids or `max_bytes`
+/// of URI text, a new URI gets id 0 (not clickable) and is counted once in `dropped`.
 const UriTable = struct {
     ids: std.StringHashMapUnmanaged(u16) = .empty,
     uris: std.ArrayList([]u8) = .empty,
+    bytes: usize = 0,
+    max_count: usize = std.math.maxInt(u16),
+    max_bytes: usize = 4 * 1024 * 1024,
+    /// Distinct URIs refused so far (saturating); see `dropped_seen`.
+    dropped: u32 = 0,
+    /// Hashes of refused URIs so a URI repeated every frame counts once. Bounded: once full,
+    /// every refusal counts, so the counter may over-count but never hides a drop.
+    dropped_seen: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    max_dropped_tracked: usize = 4096,
 
     fn deinit(self: *UriTable, alloc: Allocator) void {
         for (self.uris.items) |uri| alloc.free(uri);
         self.uris.deinit(alloc);
         self.ids.deinit(alloc);
+        self.dropped_seen.deinit(alloc);
+    }
+
+    fn recordDrop(self: *UriTable, alloc: Allocator, uri: []const u8) void {
+        const h = std.hash.Wyhash.hash(0, uri);
+        if (self.dropped_seen.contains(h)) return;
+        if (self.dropped_seen.count() < self.max_dropped_tracked) {
+            self.dropped_seen.put(alloc, h, {}) catch {};
+        }
+        self.dropped +|= 1;
     }
 
     fn intern(self: *UriTable, alloc: Allocator, uri: []const u8) u16 {
         if (self.ids.get(uri)) |id| return id;
-        if (self.uris.items.len >= std.math.maxInt(u16)) return 0;
-        const owned = alloc.dupe(u8, uri) catch return 0;
+        if (self.uris.items.len >= self.max_count or self.bytes + uri.len > self.max_bytes) {
+            self.recordDrop(alloc, uri);
+            return 0;
+        }
+        const owned = alloc.dupe(u8, uri) catch {
+            self.recordDrop(alloc, uri);
+            return 0;
+        };
         const id: u16 = @intCast(self.uris.items.len + 1);
         self.uris.append(alloc, owned) catch {
             alloc.free(owned);
+            self.recordDrop(alloc, uri);
             return 0;
         };
         self.ids.put(alloc, owned, id) catch {
             _ = self.uris.pop();
             alloc.free(owned);
+            self.recordDrop(alloc, uri);
             return 0;
         };
+        self.bytes += uri.len;
         return id;
     }
 };
@@ -1023,6 +1053,13 @@ pub fn readResponse(ptr: ?*anyopaque, out: [*]u8, buf_size: usize) callconv(.c) 
     return @intCast(len);
 }
 
+/// Number of distinct hyperlink URIs that got id 0 because the intern table was full
+/// (see `UriTable`). 0 for a null terminal.
+pub fn hyperlinkDropped(ptr: ?*anyopaque) callconv(.c) u32 {
+    const wrapper: *const TerminalWrapper = @ptrCast(@alignCast(ptr orelse return 0));
+    return wrapper.uri_table.dropped;
+}
+
 /// Copy the URI for a hyperlink id (as reported in `GhosttyCell.hyperlink_id`) into `buf`.
 /// Returns the URI's byte length (which may exceed `buf_len`, in which case the copy is
 /// truncated), or -1 for a null terminal or an unknown id.
@@ -1119,7 +1156,8 @@ test "hyperlink ids: scrollback rows export the same ids" {
     const link = "\x1b]8;;https://sb.example/9\x1b\\LINK\x1b]8;;\x1b\\";
     write(term, link, link.len);
     var i: usize = 0;
-    while (i < 6) : (i += 1) write(term, "\r\nfiller", 9);
+    const filler = "\r\nfiller";
+    while (i < 6) : (i += 1) write(term, filler, filler.len);
     _ = renderStateUpdate(term);
     try std.testing.expect(getScrollbackLength(term) > 0);
 
@@ -1130,4 +1168,117 @@ test "hyperlink ids: scrollback rows export the same ids" {
     try std.testing.expectEqual(id, row[3].hyperlink_id);
     try std.testing.expectEqual(@as(u16, 0), row[4].hyperlink_id);
     try expectUri(term, id, "https://sb.example/9");
+}
+
+fn wrapperOf(term: ?*anyopaque) *TerminalWrapper {
+    return @ptrCast(@alignCast(term.?));
+}
+
+fn unlimitedScrollback(cols: c_int, rows: c_int) ?*anyopaque {
+    return newWithConfig(cols, rows, &.{ .scrollback_limit = 0, .fg_color = 0, .bg_color = 0, .cursor_color = 0, .palette = [_]u32{0} ** 16 });
+}
+
+test "hyperlink ids: links on different pages never share an id, and one URI keeps one id across pages" {
+    const term = unlimitedScrollback(20, 3);
+    defer free(term);
+    const pages = &wrapperOf(term).terminal.screens.active.pages;
+
+    // Each link is the first hyperlink on its own page, so both have the same page-local id.
+    const first = "\x1b]8;;https://page1.example/a\x1b\\A1\x1b]8;;\x1b\\";
+    write(term, first, first.len);
+    const filler = "\r\nfiller line of text\r\n";
+    var spilled = false;
+    var i: usize = 0;
+    while (i < 20_000 and !spilled) : (i += 1) {
+        write(term, filler, filler.len);
+        if (i % 50 != 0) continue;
+        const old = pages.pin(.{ .history = .{ .y = 0 } }) orelse continue;
+        const cur = pages.pin(.{ .active = .{ .y = 0 } }) orelse continue;
+        spilled = old.node != cur.node;
+    }
+    try std.testing.expect(spilled); // otherwise this test would not exercise two pages
+
+    // Last two viewport rows: a new link B, then the first page's URI again (now on the later page).
+    const tail = "\r\n\x1b]8;;https://page2.example/b\x1b\\B2\x1b]8;;\x1b\\" ++
+        "\r\n\x1b]8;;https://page1.example/a\x1b\\A2\x1b]8;;\x1b\\";
+    write(term, tail, tail.len);
+    _ = renderStateUpdate(term);
+
+    var viewport: [20 * 3]GhosttyCell = undefined;
+    try std.testing.expectEqual(@as(c_int, 20 * 3), renderStateGetViewport(term, &viewport, viewport.len));
+    const b = viewport[20 * 1].hyperlink_id;
+    const a_later = viewport[20 * 2].hyperlink_id;
+    var row: [20]GhosttyCell = undefined;
+    try std.testing.expectEqual(@as(c_int, 20), getScrollbackLine(term, 0, &row, row.len));
+    const a_first = row[0].hyperlink_id;
+
+    try std.testing.expect(a_first != 0 and b != 0);
+    try std.testing.expect(a_first != b);
+    try std.testing.expectEqual(a_first, a_later); // same URI, different pages, viewport vs scrollback
+    try expectUri(term, a_first, "https://page1.example/a");
+    try expectUri(term, b, "https://page2.example/b");
+}
+
+test "hyperlink ids: a full table fails soft, counts each refused URI once, and keeps old ids" {
+    const term = new(80, 4);
+    defer free(term);
+    const table = wrapperOf(term).uri_table;
+    table.max_count = 2;
+
+    const s = "\x1b]8;;https://one.example\x1b\\1\x1b]8;;\x1b\\ " ++
+        "\x1b]8;;https://two.example\x1b\\2\x1b]8;;\x1b\\ " ++
+        "\x1b]8;;https://three.example\x1b\\3\x1b]8;;\x1b\\ " ++
+        "\x1b]8;;https://one.example\x1b\\1\x1b]8;;\x1b\\";
+    write(term, s, s.len);
+    _ = renderStateUpdate(term);
+
+    var cells: [80 * 4]GhosttyCell = undefined;
+    // Read twice: a repeated frame must not inflate the dropped counter.
+    for (0..2) |_| try std.testing.expectEqual(@as(c_int, 80 * 4), renderStateGetViewport(term, &cells, cells.len));
+    try std.testing.expect(cells[0].hyperlink_id != 0);
+    try std.testing.expect(cells[2].hyperlink_id != 0 and cells[2].hyperlink_id != cells[0].hyperlink_id);
+    try std.testing.expectEqual(@as(u16, 0), cells[4].hyperlink_id); // third distinct URI: refused
+    try std.testing.expectEqual(cells[0].hyperlink_id, cells[6].hyperlink_id); // known URI still resolves
+    try std.testing.expectEqual(@as(u32, 1), hyperlinkDropped(term));
+    try expectUri(term, cells[0].hyperlink_id, "https://one.example");
+    try expectUri(term, cells[2].hyperlink_id, "https://two.example");
+    try std.testing.expectEqual(@as(u32, 0), hyperlinkDropped(null));
+}
+
+test "hyperlink ids: the byte cap refuses a URI that would exceed it" {
+    const term = new(80, 2);
+    defer free(term);
+    const table = wrapperOf(term).uri_table;
+    table.max_bytes = 20; // "https://a.example" is 17 bytes
+
+    const s = "\x1b]8;;https://a.example\x1b\\A\x1b]8;;\x1b\\ \x1b]8;;https://b.example\x1b\\B\x1b]8;;\x1b\\";
+    write(term, s, s.len);
+    _ = renderStateUpdate(term);
+    var cells: [80 * 2]GhosttyCell = undefined;
+    try std.testing.expectEqual(@as(c_int, 80 * 2), renderStateGetViewport(term, &cells, cells.len));
+    try std.testing.expect(cells[0].hyperlink_id != 0);
+    try std.testing.expectEqual(@as(u16, 0), cells[2].hyperlink_id);
+    try std.testing.expectEqual(@as(u32, 1), hyperlinkDropped(term));
+}
+
+test "hyperlink ids: UriTable frees everything it allocated, including after refusals and failed allocations" {
+    const alloc = std.testing.allocator;
+    {
+        var table: UriTable = .{ .max_count = 2 };
+        defer table.deinit(alloc);
+        const a = table.intern(alloc, "https://a.example");
+        try std.testing.expectEqual(a, table.intern(alloc, "https://a.example"));
+        try std.testing.expect(table.intern(alloc, "https://b.example") != a);
+        try std.testing.expectEqual(@as(u16, 0), table.intern(alloc, "https://c.example"));
+        try std.testing.expectEqual(@as(u32, 1), table.dropped);
+    }
+    // Fail each allocation in turn: nothing may leak and the failed intern must report id 0.
+    var fail_at: usize = 0;
+    while (fail_at < 8) : (fail_at += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_at });
+        var table: UriTable = .{};
+        defer table.deinit(failing.allocator());
+        _ = table.intern(failing.allocator(), "https://a.example");
+        _ = table.intern(failing.allocator(), "https://b.example");
+    }
 }

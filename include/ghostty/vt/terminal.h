@@ -56,6 +56,7 @@ typedef struct {
     uint8_t bg_r, bg_g, bg_b;
     uint8_t flags;
     uint8_t width;
+    /** Terminal-wide OSC 8 link id (0 = not a link, or the URI table was full); resolve with ghostty_terminal_get_hyperlink_uri. Stable for the terminal's lifetime. */
     uint16_t hyperlink_id;
     uint8_t grapheme_len;  /* Number of extra codepoints beyond first (0 = no grapheme) */
     uint8_t _pad;
@@ -219,6 +220,28 @@ int ghostty_terminal_get_scrollback_grapheme(
 
 /** Check if a row is a continuation from previous row (soft-wrapped) */
 bool ghostty_terminal_is_row_wrapped(GhosttyTerminal term, int y);
+
+/**
+ * Copy the URI behind a GhosttyCell.hyperlink_id into a caller buffer.
+ * @param id Id from a cell (non-zero)
+ * @param out_buffer Buffer to receive the URI bytes (not NUL-terminated)
+ * @param buffer_size Size of buffer in bytes
+ * @return Full URI length in bytes (the copy is truncated if it exceeds
+ *         buffer_size, so retry with a larger buffer), or -1 for an unknown id
+ */
+int ghostty_terminal_get_hyperlink_uri(
+    GhosttyTerminal term,
+    uint16_t id,
+    uint8_t* out_buffer,
+    size_t buffer_size
+);
+
+/**
+ * Number of distinct hyperlink URIs refused an id because the per-terminal
+ * table was full (65535 ids or 4 MiB of URI text). Those cells report
+ * hyperlink_id 0; existing ids keep resolving.
+ */
+uint32_t ghostty_terminal_hyperlink_dropped(GhosttyTerminal term);
 
 /* ============================================================================
  * Response API - for DSR and other terminal queries
